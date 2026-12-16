@@ -8,7 +8,7 @@ export async function GET(req: Request) {
   const language = searchParams.get("language")?.trim().toLowerCase() || "";
   const genre = searchParams.get("genre")?.trim().toLowerCase() || "";
 
-  let movies = getAllMovies(false);
+  let movies = await getAllMovies(false);
   if (status) {
     movies = movies.filter((m) => m.status === status);
   }

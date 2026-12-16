@@ -19,18 +19,20 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid support request" }, { status: 400 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const id = `sup-${crypto.randomUUID()}`;
-  db.prepare(
-    "INSERT INTO support_tickets (id, name, email, mobile, transaction_id, category, message) VALUES (?, ?, ?, ?, ?, ?, ?)"
-  ).run(
-    id,
-    parsed.data.name,
-    parsed.data.email.toLowerCase(),
-    parsed.data.mobile,
-    parsed.data.transactionId || null,
-    parsed.data.category,
-    parsed.data.message
+  await db.execute(
+    "INSERT INTO support_tickets (id, name, email, mobile, transaction_id, category, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+      id,
+      parsed.data.name,
+      parsed.data.email.toLowerCase(),
+      parsed.data.mobile,
+      parsed.data.transactionId || null,
+      parsed.data.category,
+      parsed.data.message,
+      new Date().toISOString(),
+    ]
   );
 
   return NextResponse.json({

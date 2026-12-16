@@ -18,42 +18,41 @@ const createBookingSchema = z.object({
 });
 
 export async function GET() {
-  releaseExpiredHolds();
+  await releaseExpiredHolds();
   const user = await getCurrentUser();
   if (!user) {
     return NextResponse.json({ error: "Sign in to view your bookings." }, { status: 401 });
   }
 
-  const db = getDb();
-  const bookings = db
-    .prepare(
-      `SELECT
-        b.*,
-        st.show_date,
-        st.show_time,
-        st.format,
-        m.title AS movie_title,
-        m.slug AS movie_slug,
-        m.language AS movie_language,
-        m.certification AS movie_certification,
-        sc.name AS screen_name,
-        tg.name AS group_name,
-        tg.address AS group_address
-      FROM bookings b
-      JOIN showtimes st ON st.id = b.showtime_id
-      JOIN movies m ON m.id = st.movie_id
-      JOIN screens sc ON sc.id = st.screen_id
-      JOIN theatre_groups tg ON tg.id = sc.group_id
-      WHERE b.user_id = ?
-      ORDER BY b.created_at DESC`
-    )
-    .all(user.id);
+  const db = await getDb();
+  const bookings = await db.queryAll(
+    `SELECT
+      b.*,
+      st.show_date,
+      st.show_time,
+      st.format,
+      m.title AS movie_title,
+      m.slug AS movie_slug,
+      m.language AS movie_language,
+      m.certification AS movie_certification,
+      sc.name AS screen_name,
+      tg.name AS group_name,
+      tg.address AS group_address
+    FROM bookings b
+    JOIN showtimes st ON st.id = b.showtime_id
+    JOIN movies m ON m.id = st.movie_id
+    JOIN screens sc ON sc.id = st.screen_id
+    JOIN theatre_groups tg ON tg.id = sc.group_id
+    WHERE b.user_id = ?
+    ORDER BY b.created_at DESC`,
+    [user.id]
+  );
 
   return NextResponse.json({ bookings });
 }
 
 export async function POST(req: Request) {
-  releaseExpiredHolds();
+  await releaseExpiredHolds();
   const user = await getCurrentUser();
 
   try {
@@ -69,7 +68,7 @@ export async function POST(req: Request) {
     const { showtimeId, seatLabels, customerName, customerEmail, customerMobile, couponCode } = parsed.data;
     const uniqueSeats = [...new Set(seatLabels)];
 
-    const showtime = getShowtimeById(showtimeId);
+    const showtime = await getShowtimeById(showtimeId);
     if (!showtime || showtime.status !== "SCHEDULED") {
       return NextResponse.json({ error: "Selected showtime is unavailable." }, { status: 404 });
     }
@@ -93,13 +92,13 @@ export async function POST(req: Request) {
     }
 
     const rawSubtotal = selectedSeatDefs.reduce((sum, s) => sum + (s?.price || 0), 0);
-    const db = getDb();
+    const db = await getDb();
 
     let discountAmount = 0;
     let appliedCode: string | null = null;
     if (couponCode) {
       const code = couponCode.toUpperCase();
-      const offer = db.prepare("SELECT * FROM offers WHERE code = ? AND active = 1").get(code) as Offer | undefined;
+      const offer = await db.queryOne<Offer>("SELECT * FROM offers WHERE code = ? AND active = 1", [code]);
       const today = new Date().toISOString().slice(0, 10);
       if (offer && today >= offer.valid_from && today <= offer.valid_until && rawSubtotal >= offer.min_amount) {
         discountAmount =
@@ -119,60 +118,64 @@ export async function POST(req: Request) {
 
     const bookingId = `bkg-${crypto.randomUUID()}`;
     const bookingCode = `KC-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${Date.now().toString().slice(-4)}`;
-    const holdExpiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString().replace("T", " ").slice(0, 19);
+    const holdExpiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const createdAt = new Date().toISOString();
     const gateway = getPaymentGatewayStatus();
 
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const checkSeat = db.prepare("SELECT seat_label FROM booked_seats WHERE showtime_id = ? AND seat_label = ?");
+    const conflictSeat = await db.transaction(async (tx) => {
       for (const lbl of uniqueSeats) {
-        const conflict = checkSeat.get(showtimeId, lbl);
+        const conflict = await tx.queryOne<{ seat_label: string }>(
+          "SELECT seat_label FROM booked_seats WHERE showtime_id = ? AND seat_label = ?",
+          [showtimeId, lbl]
+        );
         if (conflict) {
-          db.exec("ROLLBACK");
-          return NextResponse.json(
-            { error: `Seat ${lbl} was just reserved by another guest. Please select different seats.` },
-            { status: 409 }
-          );
+          return lbl;
         }
       }
 
-      db.prepare(
+      await tx.execute(
         `INSERT INTO bookings (
           id, booking_code, user_id, showtime_id, customer_name, customer_email, customer_mobile,
           seats_json, subtotal, convenience_fee, tax_amount, discount_amount, coupon_code,
-          total_amount, status, payment_provider, payment_status, hold_expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_PAYMENT', ?, ?, ?)`
-      ).run(
-        bookingId,
-        bookingCode,
-        user?.id ?? null,
-        showtimeId,
-        customerName,
-        customerEmail.toLowerCase(),
-        customerMobile,
-        JSON.stringify(selectedSeatDefs.map((s) => ({ label: s!.label, category: s!.category, price: s!.price }))),
-        totals.subtotal,
-        totals.convenienceFee,
-        totals.taxAmount,
-        totals.discountAmount,
-        appliedCode,
-        totals.totalAmount,
-        gateway.provider,
-        gateway.configured ? "PENDING_GATEWAY_ORDER" : "GATEWAY_NOT_CONFIGURED",
-        holdExpiresAt
+          total_amount, status, payment_provider, payment_status, hold_expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_PAYMENT', ?, ?, ?, ?)`,
+        [
+          bookingId,
+          bookingCode,
+          user?.id ?? null,
+          showtimeId,
+          customerName,
+          customerEmail.toLowerCase(),
+          customerMobile,
+          JSON.stringify(selectedSeatDefs.map((s) => ({ label: s!.label, category: s!.category, price: s!.price }))),
+          totals.subtotal,
+          totals.convenienceFee,
+          totals.taxAmount,
+          totals.discountAmount,
+          appliedCode,
+          totals.totalAmount,
+          gateway.provider,
+          gateway.configured ? "PENDING_GATEWAY_ORDER" : "GATEWAY_NOT_CONFIGURED",
+          holdExpiresAt,
+          createdAt,
+        ]
       );
 
-      const lockSeat = db.prepare(
-        "INSERT INTO booked_seats (showtime_id, seat_label, booking_id, status, expires_at) VALUES (?, ?, ?, 'HELD', ?)"
-      );
       for (const lbl of uniqueSeats) {
-        lockSeat.run(showtimeId, lbl, bookingId, holdExpiresAt);
+        await tx.execute(
+          "INSERT INTO booked_seats (showtime_id, seat_label, booking_id, status, expires_at) VALUES (?, ?, ?, 'HELD', ?)",
+          [showtimeId, lbl, bookingId, holdExpiresAt]
+        );
       }
 
-      db.exec("COMMIT");
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
+      return null;
+    });
+
+    if (conflictSeat) {
+      return NextResponse.json(
+        { error: `Seat ${conflictSeat} was just reserved by another guest. Please select different seats.` },
+        { status: 409 }
+      );
     }
 
     return NextResponse.json({

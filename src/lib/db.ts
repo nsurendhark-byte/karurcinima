@@ -1,195 +1,298 @@
-import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
+import { Pool, type PoolClient } from "pg";
+
+export interface DbClient {
+  driver: "sqlite" | "postgres";
+  queryAll<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
+  queryOne<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | null>;
+  execute(sql: string, params?: unknown[]): Promise<void>;
+  transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T>;
+}
 
 const DATA_DIR = path.join(process.cwd(), "data");
 const DB_PATH = path.join(DATA_DIR, "karur-cinemas.db");
 
 declare global {
   // eslint-disable-next-line no-var
-  var __karurDb: DatabaseSync | undefined;
+  var __karurDbClient: DbClient | undefined;
   // eslint-disable-next-line no-var
-  var __karurDbInit: boolean | undefined;
+  var __karurDbInitPromise: Promise<DbClient> | undefined;
+  // eslint-disable-next-line no-var
+  var __karurPgPool: Pool | undefined;
 }
 
-export function getDb(): DatabaseSync {
+function getPostgresUrl(): string | null {
+  const url = process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim() || "";
+  return url || null;
+}
+
+function toPgSql(sql: string): string {
+  let idx = 0;
+  return sql.replace(/\?/g, () => `$${++idx}`);
+}
+
+function normalizeParams(params: unknown[] = []): (string | number | null | Uint8Array)[] {
+  return params.map((v) => {
+    if (v === undefined || v === null) return null;
+    if (typeof v === "boolean") return v ? 1 : 0;
+    if (typeof v === "number" || typeof v === "string" || v instanceof Uint8Array) return v;
+    return String(v);
+  });
+}
+
+function toPlain<T>(row: unknown): T {
+  return { ...(row as Record<string, unknown>) } as T;
+}
+
+async function createSqliteClient(): Promise<DbClient> {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  if (!global.__karurDb) {
-    global.__karurDb = new DatabaseSync(DB_PATH);
-    global.__karurDb.exec("PRAGMA journal_mode = WAL;");
-    global.__karurDb.exec("PRAGMA foreign_keys = ON;");
-  }
-  if (!global.__karurDbInit) {
-    initSchema(global.__karurDb);
-    seedDatabase(global.__karurDb);
-    global.__karurDbInit = true;
-  }
-  return global.__karurDb;
+  // Dynamic webpack-ignored import keeps Vercel serverless builds compatible when Postgres is used.
+  const sqliteMod = await import(/* webpackIgnore: true */ "node:sqlite");
+  const db = new sqliteMod.DatabaseSync(DB_PATH);
+  db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA foreign_keys = ON;");
+
+  const client: DbClient = {
+    driver: "sqlite",
+    async queryAll<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+      const rows = db.prepare(sql).all(...normalizeParams(params));
+      return rows.map((r) => toPlain<T>(r));
+    },
+    async queryOne<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | null> {
+      const row = db.prepare(sql).get(...normalizeParams(params));
+      return row ? toPlain<T>(row) : null;
+    },
+    async execute(sql: string, params: unknown[] = []): Promise<void> {
+      if (params.length === 0 && sql.trim().includes(";")) {
+        db.exec(sql);
+        return;
+      }
+      db.prepare(sql).run(...normalizeParams(params));
+    },
+    async transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const res = await fn(client);
+        db.exec("COMMIT");
+        return res;
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
+    },
+  };
+
+  return client;
 }
 
-function initSchema(db: DatabaseSync) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL UNIQUE,
-      mobile TEXT NOT NULL,
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'customer' CHECK (role IN ('customer', 'admin')),
-      mobile_verified INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
+function wrapPgRunner(runner: Pool | PoolClient): DbClient {
+  return {
+    driver: "postgres",
+    async queryAll<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+      const res = await runner.query(toPgSql(sql), normalizeParams(params));
+      return res.rows.map((r) => toPlain<T>(r));
+    },
+    async queryOne<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | null> {
+      const res = await runner.query(toPgSql(sql), normalizeParams(params));
+      return res.rows[0] ? toPlain<T>(res.rows[0]) : null;
+    },
+    async execute(sql: string, params: unknown[] = []): Promise<void> {
+      await runner.query(toPgSql(sql), normalizeParams(params));
+    },
+    async transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+      if (runner instanceof Pool) {
+        const pgClient = await runner.connect();
+        try {
+          await pgClient.query("BEGIN");
+          const txClient = wrapPgRunner(pgClient);
+          const result = await fn(txClient);
+          await pgClient.query("COMMIT");
+          return result;
+        } catch (err) {
+          await pgClient.query("ROLLBACK");
+          throw err;
+        } finally {
+          pgClient.release();
+        }
+      }
+      return fn(wrapPgRunner(runner));
+    },
+  };
+}
 
-    CREATE TABLE IF NOT EXISTS password_resets (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      token_hash TEXT NOT NULL,
-      expires_at TEXT NOT NULL,
-      used_at TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
+async function createPostgresClient(connectionString: string): Promise<DbClient> {
+  if (!global.__karurPgPool) {
+    const needsSsl =
+      !connectionString.includes("localhost") &&
+      !connectionString.includes("127.0.0.1") &&
+      !connectionString.includes("sslmode=disable");
+    global.__karurPgPool = new Pool({
+      connectionString,
+      ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
+      max: 10,
+    });
+  }
+  return wrapPgRunner(global.__karurPgPool);
+}
 
-    CREATE TABLE IF NOT EXISTS theatre_groups (
-      id TEXT PRIMARY KEY,
-      slug TEXT NOT NULL UNIQUE,
-      name TEXT NOT NULL,
-      address TEXT NOT NULL,
-      landmark TEXT NOT NULL,
-      city TEXT NOT NULL DEFAULT 'Karur',
-      pincode TEXT NOT NULL,
-      phone TEXT NOT NULL,
-      maps_url TEXT NOT NULL,
-      description TEXT NOT NULL,
-      photo_url TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    mobile TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'customer' CHECK (role IN ('customer', 'admin')),
+    mobile_verified INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS password_resets (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS theatre_groups (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    address TEXT NOT NULL,
+    landmark TEXT NOT NULL,
+    city TEXT NOT NULL DEFAULT 'Karur',
+    pincode TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    maps_url TEXT NOT NULL,
+    description TEXT NOT NULL,
+    photo_url TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS screens (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES theatre_groups(id) ON DELETE CASCADE,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    projection TEXT NOT NULL,
+    sound TEXT NOT NULL,
+    screen_type TEXT NOT NULL,
+    facilities_json TEXT NOT NULL,
+    total_rows INTEGER NOT NULL DEFAULT 10,
+    seats_per_row INTEGER NOT NULL DEFAULT 16,
+    supports_couple_seats INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1
+  )`,
+  `CREATE TABLE IF NOT EXISTS movies (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    language TEXT NOT NULL,
+    genre TEXT NOT NULL,
+    certification TEXT NOT NULL,
+    runtime_minutes INTEGER NOT NULL,
+    release_date TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'NOW_SHOWING' CHECK (status IN ('NOW_SHOWING', 'COMING_SOON', 'ARCHIVED')),
+    synopsis TEXT NOT NULL,
+    director TEXT NOT NULL,
+    cast_json TEXT NOT NULL,
+    trailer_url TEXT,
+    poster_url TEXT,
+    backdrop_url TEXT,
+    is_featured INTEGER NOT NULL DEFAULT 0,
+    is_trending INTEGER NOT NULL DEFAULT 0,
+    is_recommended INTEGER NOT NULL DEFAULT 0,
+    accent_color TEXT NOT NULL DEFAULT '#F5B82E',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS showtimes (
+    id TEXT PRIMARY KEY,
+    movie_id TEXT NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+    screen_id TEXT NOT NULL REFERENCES screens(id) ON DELETE CASCADE,
+    show_date TEXT NOT NULL,
+    show_time TEXT NOT NULL,
+    format TEXT NOT NULL DEFAULT '2D',
+    base_price INTEGER NOT NULL,
+    gold_price INTEGER NOT NULL,
+    recliner_price INTEGER NOT NULL,
+    couple_price INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'SCHEDULED' CHECK (status IN ('SCHEDULED', 'CANCELLED')),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS offers (
+    id TEXT PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    discount_type TEXT NOT NULL CHECK (discount_type IN ('FLAT', 'PERCENT')),
+    discount_value INTEGER NOT NULL,
+    min_amount INTEGER NOT NULL DEFAULT 0,
+    max_discount INTEGER NOT NULL DEFAULT 0,
+    valid_from TEXT NOT NULL,
+    valid_until TEXT NOT NULL,
+    eligibility TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+  )`,
+  `CREATE TABLE IF NOT EXISTS bookings (
+    id TEXT PRIMARY KEY,
+    booking_code TEXT NOT NULL UNIQUE,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    showtime_id TEXT NOT NULL REFERENCES showtimes(id) ON DELETE CASCADE,
+    customer_name TEXT NOT NULL,
+    customer_email TEXT NOT NULL,
+    customer_mobile TEXT NOT NULL,
+    seats_json TEXT NOT NULL,
+    subtotal INTEGER NOT NULL,
+    convenience_fee INTEGER NOT NULL,
+    tax_amount INTEGER NOT NULL,
+    discount_amount INTEGER NOT NULL DEFAULT 0,
+    coupon_code TEXT,
+    total_amount INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PENDING_PAYMENT', 'CONFIRMED', 'FAILED', 'CANCELLED_BY_MGMT', 'EXPIRED')),
+    payment_provider TEXT,
+    payment_order_id TEXT,
+    payment_id TEXT,
+    payment_status TEXT NOT NULL DEFAULT 'AWAITING_GATEWAY',
+    qr_payload TEXT,
+    hold_expires_at TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    confirmed_at TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS booked_seats (
+    showtime_id TEXT NOT NULL REFERENCES showtimes(id) ON DELETE CASCADE,
+    seat_label TEXT NOT NULL,
+    booking_id TEXT NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK (status IN ('HELD', 'CONFIRMED')),
+    expires_at TEXT,
+    PRIMARY KEY (showtime_id, seat_label)
+  )`,
+  `CREATE TABLE IF NOT EXISTS user_favorites (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    movie_id TEXT NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, movie_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS support_tickets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    mobile TEXT NOT NULL,
+    transaction_id TEXT,
+    category TEXT NOT NULL,
+    message TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'IN_REVIEW', 'RESOLVED')),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+];
 
-    CREATE TABLE IF NOT EXISTS screens (
-      id TEXT PRIMARY KEY,
-      group_id TEXT NOT NULL REFERENCES theatre_groups(id) ON DELETE CASCADE,
-      slug TEXT NOT NULL UNIQUE,
-      name TEXT NOT NULL,
-      projection TEXT NOT NULL,
-      sound TEXT NOT NULL,
-      screen_type TEXT NOT NULL,
-      facilities_json TEXT NOT NULL,
-      total_rows INTEGER NOT NULL DEFAULT 10,
-      seats_per_row INTEGER NOT NULL DEFAULT 16,
-      supports_couple_seats INTEGER NOT NULL DEFAULT 0,
-      active INTEGER NOT NULL DEFAULT 1
-    );
-
-    CREATE TABLE IF NOT EXISTS movies (
-      id TEXT PRIMARY KEY,
-      slug TEXT NOT NULL UNIQUE,
-      title TEXT NOT NULL,
-      language TEXT NOT NULL,
-      genre TEXT NOT NULL,
-      certification TEXT NOT NULL,
-      runtime_minutes INTEGER NOT NULL,
-      release_date TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'NOW_SHOWING' CHECK (status IN ('NOW_SHOWING', 'COMING_SOON', 'ARCHIVED')),
-      synopsis TEXT NOT NULL,
-      director TEXT NOT NULL,
-      cast_json TEXT NOT NULL,
-      trailer_url TEXT,
-      poster_url TEXT,
-      backdrop_url TEXT,
-      is_featured INTEGER NOT NULL DEFAULT 0,
-      is_trending INTEGER NOT NULL DEFAULT 0,
-      is_recommended INTEGER NOT NULL DEFAULT 0,
-      accent_color TEXT NOT NULL DEFAULT '#F5B82E',
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS showtimes (
-      id TEXT PRIMARY KEY,
-      movie_id TEXT NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
-      screen_id TEXT NOT NULL REFERENCES screens(id) ON DELETE CASCADE,
-      show_date TEXT NOT NULL,
-      show_time TEXT NOT NULL,
-      format TEXT NOT NULL DEFAULT '2D',
-      base_price INTEGER NOT NULL,
-      gold_price INTEGER NOT NULL,
-      recliner_price INTEGER NOT NULL,
-      couple_price INTEGER NOT NULL DEFAULT 0,
-      status TEXT NOT NULL DEFAULT 'SCHEDULED' CHECK (status IN ('SCHEDULED', 'CANCELLED')),
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS offers (
-      id TEXT PRIMARY KEY,
-      code TEXT NOT NULL UNIQUE,
-      title TEXT NOT NULL,
-      description TEXT NOT NULL,
-      discount_type TEXT NOT NULL CHECK (discount_type IN ('FLAT', 'PERCENT')),
-      discount_value INTEGER NOT NULL,
-      min_amount INTEGER NOT NULL DEFAULT 0,
-      max_discount INTEGER NOT NULL DEFAULT 0,
-      valid_from TEXT NOT NULL,
-      valid_until TEXT NOT NULL,
-      eligibility TEXT NOT NULL,
-      active INTEGER NOT NULL DEFAULT 1
-    );
-
-    CREATE TABLE IF NOT EXISTS bookings (
-      id TEXT PRIMARY KEY,
-      booking_code TEXT NOT NULL UNIQUE,
-      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-      showtime_id TEXT NOT NULL REFERENCES showtimes(id) ON DELETE CASCADE,
-      customer_name TEXT NOT NULL,
-      customer_email TEXT NOT NULL,
-      customer_mobile TEXT NOT NULL,
-      seats_json TEXT NOT NULL,
-      subtotal INTEGER NOT NULL,
-      convenience_fee INTEGER NOT NULL,
-      tax_amount INTEGER NOT NULL,
-      discount_amount INTEGER NOT NULL DEFAULT 0,
-      coupon_code TEXT,
-      total_amount INTEGER NOT NULL,
-      status TEXT NOT NULL CHECK (status IN ('PENDING_PAYMENT', 'CONFIRMED', 'FAILED', 'CANCELLED_BY_MGMT', 'EXPIRED')),
-      payment_provider TEXT,
-      payment_order_id TEXT,
-      payment_id TEXT,
-      payment_status TEXT NOT NULL DEFAULT 'AWAITING_GATEWAY',
-      qr_payload TEXT,
-      hold_expires_at TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      confirmed_at TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS booked_seats (
-      showtime_id TEXT NOT NULL REFERENCES showtimes(id) ON DELETE CASCADE,
-      seat_label TEXT NOT NULL,
-      booking_id TEXT NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
-      status TEXT NOT NULL CHECK (status IN ('HELD', 'CONFIRMED')),
-      expires_at TEXT,
-      PRIMARY KEY (showtime_id, seat_label)
-    );
-
-    CREATE TABLE IF NOT EXISTS user_favorites (
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      movie_id TEXT NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      PRIMARY KEY (user_id, movie_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS support_tickets (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL,
-      mobile TEXT NOT NULL,
-      transaction_id TEXT,
-      category TEXT NOT NULL,
-      message TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'IN_REVIEW', 'RESOLVED')),
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-  `);
+async function initSchema(db: DbClient) {
+  for (const stmt of SCHEMA_STATEMENTS) {
+    await db.execute(stmt);
+  }
 }
 
 function formatLocalDate(offsetDays: number): string {
@@ -201,18 +304,9 @@ function formatLocalDate(offsetDays: number): string {
   return `${year}-${month}-${day}`;
 }
 
-function seedDatabase(db: DatabaseSync) {
-  const groupCount = db.prepare("SELECT COUNT(*) as c FROM theatre_groups").get() as { c: number };
-  if (groupCount.c === 0) {
-    const insertGroup = db.prepare(`
-      INSERT INTO theatre_groups (id, slug, name, address, landmark, city, pincode, phone, maps_url, description, photo_url)
-      VALUES (?, ?, ?, ?, ?, 'Karur', ?, ?, ?, ?, NULL)
-    `);
-    const insertScreen = db.prepare(`
-      INSERT INTO screens (id, group_id, slug, name, projection, sound, screen_type, facilities_json, total_rows, seats_per_row, supports_couple_seats, active)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-    `);
-
+async function seedDatabase(db: DbClient) {
+  const groupCount = await db.queryOne<{ c: number }>("SELECT COUNT(*) as c FROM theatre_groups");
+  if (Number(groupCount?.c || 0) === 0) {
     const groups = [
       {
         id: "grp-ajantha-ellora",
@@ -365,35 +459,35 @@ function seedDatabase(db: DatabaseSync) {
     ];
 
     for (const g of groups) {
-      insertGroup.run(g.id, g.slug, g.name, g.address, g.landmark, g.pincode, g.phone, g.mapsUrl, g.description);
+      await db.execute(
+        `INSERT INTO theatre_groups (id, slug, name, address, landmark, city, pincode, phone, maps_url, description, photo_url)
+         VALUES (?, ?, ?, ?, ?, 'Karur', ?, ?, ?, ?, NULL) ON CONFLICT (id) DO NOTHING`,
+        [g.id, g.slug, g.name, g.address, g.landmark, g.pincode, g.phone, g.mapsUrl, g.description]
+      );
       for (const s of g.screens) {
-        insertScreen.run(
-          s.id,
-          g.id,
-          s.slug,
-          s.name,
-          s.projection,
-          s.sound,
-          s.screenType,
-          JSON.stringify(s.facilities),
-          s.rows,
-          s.cols,
-          s.couple
+        await db.execute(
+          `INSERT INTO screens (id, group_id, slug, name, projection, sound, screen_type, facilities_json, total_rows, seats_per_row, supports_couple_seats, active)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT (id) DO NOTHING`,
+          [
+            s.id,
+            g.id,
+            s.slug,
+            s.name,
+            s.projection,
+            s.sound,
+            s.screenType,
+            JSON.stringify(s.facilities),
+            s.rows,
+            s.cols,
+            s.couple,
+          ]
         );
       }
     }
   }
 
-  const movieCount = db.prepare("SELECT COUNT(*) as c FROM movies").get() as { c: number };
-  if (movieCount.c === 0) {
-    const insertMovie = db.prepare(`
-      INSERT INTO movies (
-        id, slug, title, language, genre, certification, runtime_minutes, release_date,
-        status, synopsis, director, cast_json, trailer_url, poster_url, backdrop_url,
-        is_featured, is_trending, is_recommended, accent_color
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)
-    `);
-
+  const movieCount = await db.queryOne<{ c: number }>("SELECT COUNT(*) as c FROM movies");
+  if (Number(movieCount?.c || 0) === 0) {
     const movies = [
       {
         id: "mov-love-bite",
@@ -657,31 +751,34 @@ function seedDatabase(db: DatabaseSync) {
       },
     ];
 
-    const insertShow = db.prepare(`
-      INSERT INTO showtimes (id, movie_id, screen_id, show_date, show_time, format, base_price, gold_price, recliner_price, couple_price, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED')
-    `);
-
     const slotTemplates = ["10:30 AM", "02:15 PM", "06:30 PM", "09:45 PM"];
 
     for (const m of movies) {
-      insertMovie.run(
-        m.id,
-        m.slug,
-        m.title,
-        m.language,
-        m.genre,
-        m.certification,
-        m.runtime,
-        m.releaseDate,
-        m.status,
-        m.synopsis,
-        m.director,
-        JSON.stringify(m.cast),
-        m.featured,
-        m.trending,
-        m.recommended,
-        m.accent
+      await db.execute(
+        `INSERT INTO movies (
+          id, slug, title, language, genre, certification, runtime_minutes, release_date,
+          status, synopsis, director, cast_json, trailer_url, poster_url, backdrop_url,
+          is_featured, is_trending, is_recommended, accent_color
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)
+        ON CONFLICT (id) DO NOTHING`,
+        [
+          m.id,
+          m.slug,
+          m.title,
+          m.language,
+          m.genre,
+          m.certification,
+          m.runtime,
+          m.releaseDate,
+          m.status,
+          m.synopsis,
+          m.director,
+          JSON.stringify(m.cast),
+          m.featured,
+          m.trending,
+          m.recommended,
+          m.accent,
+        ]
       );
 
       if (m.status === "NOW_SHOWING") {
@@ -693,87 +790,126 @@ function seedDatabase(db: DatabaseSync) {
             const basePrice = isKavithalaya ? 110 : isLaser ? 160 : 140;
             const goldPrice = isKavithalaya ? 140 : isLaser ? 200 : 180;
             const reclinerPrice = isKavithalaya ? 180 : isLaser ? 260 : 230;
-            const couplePrice = screenId === "scr-ajantha" || screenId === "scr-thinnappa-1" || screenId === "scr-thinnappa-2" ? reclinerPrice * 2 : 0;
+            const couplePrice =
+              screenId === "scr-ajantha" || screenId === "scr-thinnappa-1" || screenId === "scr-thinnappa-2"
+                ? reclinerPrice * 2
+                : 0;
 
-            slotTemplates.forEach((time, idx) => {
+            for (let idx = 0; idx < slotTemplates.length; idx++) {
               const showId = `sh-${m.slug}-${screenId}-${dayOffset}-${idx}`;
-              insertShow.run(
-                showId,
-                m.id,
-                screenId,
-                showDate,
-                time,
-                m.formats[0],
-                basePrice,
-                goldPrice,
-                reclinerPrice,
-                couplePrice
+              await db.execute(
+                `INSERT INTO showtimes (id, movie_id, screen_id, show_date, show_time, format, base_price, gold_price, recliner_price, couple_price, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED') ON CONFLICT (id) DO NOTHING`,
+                [
+                  showId,
+                  m.id,
+                  screenId,
+                  showDate,
+                  slotTemplates[idx],
+                  m.formats[0],
+                  basePrice,
+                  goldPrice,
+                  reclinerPrice,
+                  couplePrice,
+                ]
               );
-            });
+            }
           }
         }
       }
     }
   }
 
-  const offerCount = db.prepare("SELECT COUNT(*) as c FROM offers").get() as { c: number };
-  if (offerCount.c === 0) {
-    const insertOffer = db.prepare(`
-      INSERT INTO offers (id, code, title, description, discount_type, discount_value, min_amount, max_discount, valid_from, valid_until, eligibility, active)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-    `);
-    insertOffer.run(
-      "off-karur-first",
-      "KARUR50",
-      "Flat ₹50 Off First Online Booking",
-      "Applicable on minimum ticket subtotal of ₹300 across Ajantha Ellora, Thinnappa, Kalaiarangam Kavithalaya, and Amutha Ponamutha.",
-      "FLAT",
-      50,
-      300,
-      50,
-      formatLocalDate(-5),
-      formatLocalDate(90),
-      "Valid once per registered mobile/email on online bookings."
-    );
-    insertOffer.run(
-      "off-laser-atmos",
-      "LASER15",
-      "15% Off RGB Laser Atmos Shows",
-      "Save 15% (up to ₹90) on Thinnappa Screen 2 RGB Laser Atmos showtimes.",
-      "PERCENT",
-      15,
-      250,
-      90,
-      formatLocalDate(-5),
-      formatLocalDate(60),
-      "Valid on weekday Morning and Afternoon shows."
-    );
-    insertOffer.run(
-      "off-family-combo",
-      "FAMILY100",
-      "₹100 Off 4+ Tickets",
-      "Ideal for family outings across all Karur Cinemas screens when booking ₹600 or more.",
-      "FLAT",
-      100,
-      600,
-      100,
-      formatLocalDate(-5),
-      formatLocalDate(60),
-      "Minimum booking subtotal ₹600."
-    );
+  const offerCount = await db.queryOne<{ c: number }>("SELECT COUNT(*) as c FROM offers");
+  if (Number(offerCount?.c || 0) === 0) {
+    const offers = [
+      [
+        "off-karur-first",
+        "KARUR50",
+        "Flat ₹50 Off First Online Booking",
+        "Applicable on minimum ticket subtotal of ₹300 across Ajantha Ellora, Thinnappa, Kalaiarangam Kavithalaya, and Amutha Ponamutha.",
+        "FLAT",
+        50,
+        300,
+        50,
+        formatLocalDate(-5),
+        formatLocalDate(90),
+        "Valid once per registered mobile/email on online bookings.",
+      ],
+      [
+        "off-laser-atmos",
+        "LASER15",
+        "15% Off RGB Laser Atmos Shows",
+        "Save 15% (up to ₹90) on Thinnappa Screen 2 RGB Laser Atmos showtimes.",
+        "PERCENT",
+        15,
+        250,
+        90,
+        formatLocalDate(-5),
+        formatLocalDate(60),
+        "Valid on weekday Morning and Afternoon shows.",
+      ],
+      [
+        "off-family-combo",
+        "FAMILY100",
+        "₹100 Off 4+ Tickets",
+        "Ideal for family outings across all Karur Cinemas screens when booking ₹600 or more.",
+        "FLAT",
+        100,
+        600,
+        100,
+        formatLocalDate(-5),
+        formatLocalDate(60),
+        "Minimum booking subtotal ₹600.",
+      ],
+    ];
+    for (const o of offers) {
+      await db.execute(
+        `INSERT INTO offers (id, code, title, description, discount_type, discount_value, min_amount, max_discount, valid_from, valid_until, eligibility, active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT (id) DO NOTHING`,
+        o
+      );
+    }
   }
 
-  // Seed admin only if explicitly provided via environment variables (never hardcoded!)
   const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
   const adminPassword = process.env.ADMIN_PASSWORD;
   const adminName = process.env.ADMIN_NAME?.trim() || "Karur Cinemas Admin";
   if (adminEmail && adminPassword) {
-    const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(adminEmail) as { id: string } | undefined;
+    const existing = await db.queryOne<{ id: string }>("SELECT id FROM users WHERE email = ?", [adminEmail]);
     if (!existing) {
       const hash = bcrypt.hashSync(adminPassword, 10);
-      db.prepare(
-        "INSERT INTO users (id, name, email, mobile, password_hash, role, mobile_verified) VALUES (?, ?, ?, ?, ?, 'admin', 1)"
-      ).run(`usr-${crypto.randomUUID()}`, adminName, adminEmail, "04324232408", hash);
+      await db.execute(
+        "INSERT INTO users (id, name, email, mobile, password_hash, role, mobile_verified) VALUES (?, ?, ?, ?, ?, 'admin', 1)",
+        [`usr-${crypto.randomUUID()}`, adminName, adminEmail, "04324232408", hash]
+      );
     }
   }
+}
+
+export async function getDb(): Promise<DbClient> {
+  if (global.__karurDbClient) {
+    return global.__karurDbClient;
+  }
+
+  if (!global.__karurDbInitPromise) {
+    global.__karurDbInitPromise = (async () => {
+      const pgUrl = getPostgresUrl();
+      if (!pgUrl && process.env.VERCEL === "1") {
+        throw new Error(
+          "Persistent database not configured for Vercel: set DATABASE_URL or POSTGRES_URL (e.g., Neon/Supabase/Vercel Postgres) in Vercel Environment Variables."
+        );
+      }
+      const client = pgUrl ? await createPostgresClient(pgUrl) : await createSqliteClient();
+      await initSchema(client);
+      await seedDatabase(client);
+      global.__karurDbClient = client;
+      return client;
+    })().catch((err) => {
+      global.__karurDbInitPromise = undefined;
+      throw err;
+    });
+  }
+
+  return global.__karurDbInitPromise;
 }

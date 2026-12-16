@@ -12,10 +12,10 @@ export default async function MovieDetailPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const movie = getMovieBySlug(slug);
+  const movie = await getMovieBySlug(slug);
   if (!movie) notFound();
 
-  const showtimes = getShowtimes({ movieId: movie.id });
+  const showtimes = await getShowtimes({ movieId: movie.id });
 
   // Group showtimes by date -> cinema group
   const byDate = new Map<string, typeof showtimes>();

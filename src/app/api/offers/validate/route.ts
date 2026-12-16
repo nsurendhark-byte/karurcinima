@@ -15,11 +15,9 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Invalid coupon request." }, { status: 400 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const code = parsed.data.code.toUpperCase();
-  const offer = db
-    .prepare("SELECT * FROM offers WHERE code = ? AND active = 1")
-    .get(code) as Offer | undefined;
+  const offer = await db.queryOne<Offer>("SELECT * FROM offers WHERE code = ? AND active = 1", [code]);
 
   if (!offer) {
     return NextResponse.json({ error: "Promo code not found or inactive." }, { status: 404 });

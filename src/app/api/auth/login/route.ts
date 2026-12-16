@@ -17,21 +17,17 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Enter valid email and password." }, { status: 400 });
     }
 
-    const db = getDb();
+    const db = await getDb();
     const email = parsed.data.email.toLowerCase();
-    const user = db
-      .prepare("SELECT id, name, email, mobile, password_hash, role, mobile_verified FROM users WHERE email = ?")
-      .get(email) as
-      | {
-          id: string;
-          name: string;
-          email: string;
-          mobile: string;
-          password_hash: string;
-          role: "customer" | "admin";
-          mobile_verified: number;
-        }
-      | undefined;
+    const user = await db.queryOne<{
+      id: string;
+      name: string;
+      email: string;
+      mobile: string;
+      password_hash: string;
+      role: "customer" | "admin";
+      mobile_verified: number;
+    }>("SELECT id, name, email, mobile, password_hash, role, mobile_verified FROM users WHERE email = ?", [email]);
 
     if (!user || !(await bcrypt.compare(parsed.data.password, user.password_hash))) {
       return NextResponse.json({ error: "Invalid email or password." }, { status: 401 });

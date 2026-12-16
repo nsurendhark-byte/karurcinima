@@ -3,7 +3,7 @@ import { ContactClient } from "@/components/ContactClient";
 
 export const dynamic = "force-dynamic";
 
-export default function ContactPage() {
-  const groups = getAllTheatreGroups();
+export default async function ContactPage() {
+  const groups = await getAllTheatreGroups();
   return <ContactClient groups={groups} />;
 }

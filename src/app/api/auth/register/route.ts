@@ -20,9 +20,9 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid input" }, { status: 400 });
     }
 
-    const db = getDb();
+    const db = await getDb();
     const email = parsed.data.email.toLowerCase();
-    const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
+    const existing = await db.queryOne("SELECT id FROM users WHERE email = ?", [email]);
     if (existing) {
       return NextResponse.json({ error: "An account with this email already exists." }, { status: 409 });
     }
@@ -30,9 +30,10 @@ export async function POST(req: Request) {
     const userId = `usr-${crypto.randomUUID()}`;
     const hash = await bcrypt.hash(parsed.data.password, 10);
 
-    db.prepare(
-      "INSERT INTO users (id, name, email, mobile, password_hash, role, mobile_verified) VALUES (?, ?, ?, ?, ?, 'customer', 0)"
-    ).run(userId, parsed.data.name, email, parsed.data.mobile, hash);
+    await db.execute(
+      "INSERT INTO users (id, name, email, mobile, password_hash, role, mobile_verified) VALUES (?, ?, ?, ?, ?, 'customer', 0)",
+      [userId, parsed.data.name, email, parsed.data.mobile, hash]
+    );
 
     await setSessionCookie(userId, "customer");
     return NextResponse.json({

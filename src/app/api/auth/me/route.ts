@@ -26,8 +26,12 @@ export async function PATCH(req: Request) {
   if (!parsed.success) {
     return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid profile data" }, { status: 400 });
   }
-  const db = getDb();
-  db.prepare("UPDATE users SET name = ?, mobile = ? WHERE id = ?").run(parsed.data.name, parsed.data.mobile, user.id);
+  const db = await getDb();
+  await db.execute("UPDATE users SET name = ?, mobile = ? WHERE id = ?", [
+    parsed.data.name,
+    parsed.data.mobile,
+    user.id,
+  ]);
   return NextResponse.json({
     user: {
       ...user,

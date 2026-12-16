@@ -13,12 +13,14 @@ export async function GET(
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const db = getDb();
-  const booking = db
-    .prepare("SELECT id, user_id, booking_code, status, qr_payload FROM bookings WHERE id = ?")
-    .get(id) as
-    | { id: string; user_id: string | null; booking_code: string; status: string; qr_payload: string | null }
-    | undefined;
+  const db = await getDb();
+  const booking = await db.queryOne<{
+    id: string;
+    user_id: string | null;
+    booking_code: string;
+    status: string;
+    qr_payload: string | null;
+  }>("SELECT id, user_id, booking_code, status, qr_payload FROM bookings WHERE id = ?", [id]);
 
   if (!booking || (booking.user_id !== user.id && user.role !== "admin")) {
     return NextResponse.json({ error: "Booking not found." }, { status: 404 });

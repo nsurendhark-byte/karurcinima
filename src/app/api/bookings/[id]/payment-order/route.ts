@@ -7,20 +7,18 @@ export async function POST(
   _req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  releaseExpiredHolds();
+  await releaseExpiredHolds();
   const { id } = await context.params;
   const gateway = getPaymentGatewayStatus();
 
-  const db = getDb();
-  const booking = db.prepare("SELECT * FROM bookings WHERE id = ?").get(id) as
-    | {
-        id: string;
-        booking_code: string;
-        total_amount: number;
-        status: string;
-        hold_expires_at: string;
-      }
-    | undefined;
+  const db = await getDb();
+  const booking = await db.queryOne<{
+    id: string;
+    booking_code: string;
+    total_amount: number;
+    status: string;
+    hold_expires_at: string;
+  }>("SELECT * FROM bookings WHERE id = ?", [id]);
 
   if (!booking) {
     return NextResponse.json({ error: "Booking hold not found." }, { status: 404 });
@@ -60,10 +58,10 @@ export async function POST(
       return NextResponse.json({ error: "Payment gateway rejected order creation." }, { status: 502 });
     }
     const order = (await resp.json()) as { id: string; amount: number; currency: string };
-    db.prepare("UPDATE bookings SET payment_order_id = ?, payment_status = 'ORDER_CREATED' WHERE id = ?").run(
+    await db.execute("UPDATE bookings SET payment_order_id = ?, payment_status = 'ORDER_CREATED' WHERE id = ?", [
       order.id,
-      booking.id
-    );
+      booking.id,
+    ]);
     return NextResponse.json({
       gatewayConfigured: true,
       provider: "razorpay",

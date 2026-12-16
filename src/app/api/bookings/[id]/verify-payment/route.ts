@@ -14,7 +14,7 @@ export async function POST(
   req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  releaseExpiredHolds();
+  await releaseExpiredHolds();
   const { id } = await context.params;
   const gateway = getPaymentGatewayStatus();
 
@@ -31,18 +31,16 @@ export async function POST(
     return NextResponse.json({ error: "Missing payment verification fields." }, { status: 400 });
   }
 
-  const db = getDb();
-  const booking = db.prepare("SELECT * FROM bookings WHERE id = ?").get(id) as
-    | {
-        id: string;
-        booking_code: string;
-        showtime_id: string;
-        seats_json: string;
-        total_amount: number;
-        status: string;
-        payment_order_id: string | null;
-      }
-    | undefined;
+  const db = await getDb();
+  const booking = await db.queryOne<{
+    id: string;
+    booking_code: string;
+    showtime_id: string;
+    seats_json: string;
+    total_amount: number;
+    status: string;
+    payment_order_id: string | null;
+  }>("SELECT * FROM bookings WHERE id = ?", [id]);
 
   if (!booking || booking.status !== "PENDING_PAYMENT") {
     return NextResponse.json({ error: "Booking is no longer eligible for payment verification." }, { status: 400 });
@@ -61,8 +59,8 @@ export async function POST(
     });
 
   if (!valid) {
-    db.prepare("UPDATE bookings SET status = 'FAILED', payment_status = 'SIGNATURE_INVALID' WHERE id = ?").run(id);
-    db.prepare("DELETE FROM booked_seats WHERE booking_id = ?").run(id);
+    await db.execute("UPDATE bookings SET status = 'FAILED', payment_status = 'SIGNATURE_INVALID' WHERE id = ?", [id]);
+    await db.execute("DELETE FROM booked_seats WHERE booking_id = ?", [id]);
     return NextResponse.json({ error: "Payment signature verification failed." }, { status: 400 });
   }
 
@@ -73,20 +71,16 @@ export async function POST(
     amount: booking.total_amount,
   });
 
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    db.prepare(
+  const confirmedAt = new Date().toISOString();
+  await db.transaction(async (tx) => {
+    await tx.execute(
       `UPDATE bookings
-       SET status = 'CONFIRMED', payment_id = ?, payment_status = 'PAID', qr_payload = ?, confirmed_at = datetime('now')
-       WHERE id = ?`
-    ).run(parsed.data.paymentId, qrPayload, id);
-
-    db.prepare("UPDATE booked_seats SET status = 'CONFIRMED', expires_at = NULL WHERE booking_id = ?").run(id);
-    db.exec("COMMIT");
-  } catch {
-    db.exec("ROLLBACK");
-    return NextResponse.json({ error: "Failed to finalize confirmed booking." }, { status: 500 });
-  }
+       SET status = 'CONFIRMED', payment_id = ?, payment_status = 'PAID', qr_payload = ?, confirmed_at = ?
+       WHERE id = ?`,
+      [parsed.data.paymentId, qrPayload, confirmedAt, id]
+    );
+    await tx.execute("UPDATE booked_seats SET status = 'CONFIRMED', expires_at = NULL WHERE booking_id = ?", [id]);
+  });
 
   return NextResponse.json({
     ok: true,

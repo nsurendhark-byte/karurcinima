@@ -3,7 +3,7 @@ import { MoviesClient } from "@/components/MoviesClient";
 
 export const dynamic = "force-dynamic";
 
-export default function MoviesPage() {
-  const movies = getAllMovies(false);
+export default async function MoviesPage() {
+  const movies = await getAllMovies(false);
   return <MoviesClient initialMovies={movies} />;
 }

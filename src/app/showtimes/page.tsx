@@ -3,9 +3,11 @@ import { ShowtimesClient } from "@/components/ShowtimesClient";
 
 export const dynamic = "force-dynamic";
 
-export default function ShowtimesPage() {
-  const showtimes = getShowtimes();
-  const movies = getAllMovies(false);
-  const groups = getAllTheatreGroups();
+export default async function ShowtimesPage() {
+  const [showtimes, movies, groups] = await Promise.all([
+    getShowtimes(),
+    getAllMovies(false),
+    getAllTheatreGroups(),
+  ]);
   return <ShowtimesClient showtimes={showtimes} movies={movies} groups={groups} />;
 }

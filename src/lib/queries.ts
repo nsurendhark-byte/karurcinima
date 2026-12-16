@@ -1,26 +1,28 @@
 import { getDb } from "./db";
 import type { Movie, Offer, Screen, ShowtimeWithContext, TheatreGroup } from "./types";
 
-export function releaseExpiredHolds() {
-  const db = getDb();
-  const expired = db
-    .prepare("SELECT DISTINCT booking_id FROM booked_seats WHERE status = 'HELD' AND expires_at IS NOT NULL AND expires_at < datetime('now')")
-    .all() as { booking_id: string }[];
+export async function releaseExpiredHolds(): Promise<void> {
+  const db = await getDb();
+  const nowIso = new Date().toISOString();
+  const expired = await db.queryAll<{ booking_id: string }>(
+    "SELECT DISTINCT booking_id FROM booked_seats WHERE status = 'HELD' AND expires_at IS NOT NULL AND expires_at < ?",
+    [nowIso]
+  );
 
   if (expired.length === 0) return;
 
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    db.prepare("DELETE FROM booked_seats WHERE status = 'HELD' AND expires_at IS NOT NULL AND expires_at < datetime('now')").run();
-    const markExpired = db.prepare("UPDATE bookings SET status = 'EXPIRED', payment_status = 'HOLD_EXPIRED' WHERE id = ? AND status = 'PENDING_PAYMENT'");
+  await db.transaction(async (tx) => {
+    await tx.execute(
+      "DELETE FROM booked_seats WHERE status = 'HELD' AND expires_at IS NOT NULL AND expires_at < ?",
+      [nowIso]
+    );
     for (const row of expired) {
-      markExpired.run(row.booking_id);
+      await tx.execute(
+        "UPDATE bookings SET status = 'EXPIRED', payment_status = 'HOLD_EXPIRED' WHERE id = ? AND status = 'PENDING_PAYMENT'",
+        [row.booking_id]
+      );
     }
-    db.exec("COMMIT");
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
+  });
 }
 
 function mapMovieRow(row: Record<string, unknown>): Movie {
@@ -76,28 +78,26 @@ function mapScreenRow(row: Record<string, unknown>): Screen {
   };
 }
 
-export function getAllMovies(includeArchived = false): Movie[] {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      includeArchived
-        ? "SELECT * FROM movies ORDER BY status ASC, is_featured DESC, release_date DESC"
-        : "SELECT * FROM movies WHERE status != 'ARCHIVED' ORDER BY status ASC, is_featured DESC, release_date DESC"
-    )
-    .all() as Record<string, unknown>[];
+export async function getAllMovies(includeArchived = false): Promise<Movie[]> {
+  const db = await getDb();
+  const rows = await db.queryAll<Record<string, unknown>>(
+    includeArchived
+      ? "SELECT * FROM movies ORDER BY status ASC, is_featured DESC, release_date DESC"
+      : "SELECT * FROM movies WHERE status != 'ARCHIVED' ORDER BY status ASC, is_featured DESC, release_date DESC"
+  );
   return rows.map(mapMovieRow);
 }
 
-export function getMovieBySlug(slug: string): Movie | null {
-  const db = getDb();
-  const row = db.prepare("SELECT * FROM movies WHERE slug = ?").get(slug) as Record<string, unknown> | undefined;
+export async function getMovieBySlug(slug: string): Promise<Movie | null> {
+  const db = await getDb();
+  const row = await db.queryOne<Record<string, unknown>>("SELECT * FROM movies WHERE slug = ?", [slug]);
   return row ? mapMovieRow(row) : null;
 }
 
-export function getAllTheatreGroups(): TheatreGroup[] {
-  const db = getDb();
-  const groups = db.prepare("SELECT * FROM theatre_groups ORDER BY name ASC").all() as Record<string, unknown>[];
-  const screens = db.prepare("SELECT * FROM screens WHERE active = 1 ORDER BY name ASC").all() as Record<string, unknown>[];
+export async function getAllTheatreGroups(): Promise<TheatreGroup[]> {
+  const db = await getDb();
+  const groups = await db.queryAll<Record<string, unknown>>("SELECT * FROM theatre_groups ORDER BY name ASC");
+  const screens = await db.queryAll<Record<string, unknown>>("SELECT * FROM screens WHERE active = 1 ORDER BY name ASC");
   const screenList = screens.map(mapScreenRow);
 
   return groups.map((g) => ({
@@ -116,18 +116,18 @@ export function getAllTheatreGroups(): TheatreGroup[] {
   }));
 }
 
-export function getTheatreGroupBySlug(slug: string): TheatreGroup | null {
-  const all = getAllTheatreGroups();
+export async function getTheatreGroupBySlug(slug: string): Promise<TheatreGroup | null> {
+  const all = await getAllTheatreGroups();
   return all.find((g) => g.slug === slug) ?? null;
 }
 
-export function getShowtimes(filters?: {
+export async function getShowtimes(filters?: {
   movieId?: string;
   groupId?: string;
   screenId?: string;
   showDate?: string;
-}): ShowtimeWithContext[] {
-  const db = getDb();
+}): Promise<ShowtimeWithContext[]> {
+  const db = await getDb();
   const clauses: string[] = ["st.status = 'SCHEDULED'"];
   const params: string[] = [];
 
@@ -177,14 +177,13 @@ export function getShowtimes(filters?: {
     WHERE ${clauses.join(" AND ")}
     ORDER BY st.show_date ASC, st.show_time ASC
   `;
-  const rows = db.prepare(sql).all(...params) as unknown as ShowtimeWithContext[];
-  return rows.map((r) => ({ ...r }));
+  return db.queryAll<ShowtimeWithContext>(sql, params);
 }
 
-export function getShowtimeById(id: string): ShowtimeWithContext | null {
-  const db = getDb();
-  const row = db
-    .prepare(`
+export async function getShowtimeById(id: string): Promise<ShowtimeWithContext | null> {
+  const db = await getDb();
+  return db.queryOne<ShowtimeWithContext>(
+    `
       SELECT
         st.*,
         m.title AS movie_title,
@@ -211,13 +210,12 @@ export function getShowtimeById(id: string): ShowtimeWithContext | null {
       JOIN screens sc ON sc.id = st.screen_id
       JOIN theatre_groups tg ON tg.id = sc.group_id
       WHERE st.id = ?
-    `)
-    .get(id) as unknown as ShowtimeWithContext | undefined;
-  return row ? { ...row } : null;
+    `,
+    [id]
+  );
 }
 
-export function getActiveOffers(): Offer[] {
-  const db = getDb();
-  const rows = db.prepare("SELECT * FROM offers WHERE active = 1 ORDER BY valid_until ASC").all() as unknown as Offer[];
-  return rows.map((r) => ({ ...r }));
+export async function getActiveOffers(): Promise<Offer[]> {
+  const db = await getDb();
+  return db.queryAll<Offer>("SELECT * FROM offers WHERE active = 1 ORDER BY valid_until ASC");
 }

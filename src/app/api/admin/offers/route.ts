@@ -21,8 +21,8 @@ export async function GET() {
   if (!(await requireAdmin())) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
-  const db = getDb();
-  return NextResponse.json({ offers: db.prepare("SELECT * FROM offers ORDER BY valid_until DESC").all() });
+  const db = await getDb();
+  return NextResponse.json({ offers: await db.queryAll("SELECT * FROM offers ORDER BY valid_until DESC") });
 }
 
 export async function POST(req: Request) {
@@ -34,23 +34,24 @@ export async function POST(req: Request) {
   if (!parsed.success) {
     return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid offer payload." }, { status: 400 });
   }
-  const db = getDb();
+  const db = await getDb();
   const id = `off-${crypto.randomUUID().slice(0, 8)}`;
-  db.prepare(
+  await db.execute(
     `INSERT INTO offers (id, code, title, description, discount_type, discount_value, min_amount, max_discount, valid_from, valid_until, eligibility, active)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
-  ).run(
-    id,
-    parsed.data.code.toUpperCase(),
-    parsed.data.title,
-    parsed.data.description,
-    parsed.data.discount_type,
-    parsed.data.discount_value,
-    parsed.data.min_amount,
-    parsed.data.max_discount,
-    parsed.data.valid_from,
-    parsed.data.valid_until,
-    parsed.data.eligibility
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+    [
+      id,
+      parsed.data.code.toUpperCase(),
+      parsed.data.title,
+      parsed.data.description,
+      parsed.data.discount_type,
+      parsed.data.discount_value,
+      parsed.data.min_amount,
+      parsed.data.max_discount,
+      parsed.data.valid_from,
+      parsed.data.valid_until,
+      parsed.data.eligibility,
+    ]
   );
   return NextResponse.json({ ok: true, id });
 }
@@ -61,8 +62,8 @@ export async function PATCH(req: Request) {
   }
   const body = await req.json();
   if (!body.id) return NextResponse.json({ error: "Offer id required." }, { status: 400 });
-  const db = getDb();
-  db.prepare("UPDATE offers SET active = ? WHERE id = ?").run(body.active ? 1 : 0, String(body.id));
+  const db = await getDb();
+  await db.execute("UPDATE offers SET active = ? WHERE id = ?", [body.active ? 1 : 0, String(body.id)]);
   return NextResponse.json({ ok: true });
 }
 
@@ -73,7 +74,7 @@ export async function DELETE(req: Request) {
   const { searchParams } = new URL(req.url);
   const id = searchParams.get("id");
   if (!id) return NextResponse.json({ error: "Offer id required." }, { status: 400 });
-  const db = getDb();
-  db.prepare("DELETE FROM offers WHERE id = ?").run(id);
+  const db = await getDb();
+  await db.execute("DELETE FROM offers WHERE id = ?", [id]);
   return NextResponse.json({ ok: true });
 }

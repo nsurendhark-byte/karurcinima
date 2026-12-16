@@ -4,8 +4,8 @@ import { getAllTheatreGroups } from "@/lib/queries";
 
 export const dynamic = "force-dynamic";
 
-export default function CinemasPage() {
-  const groups = getAllTheatreGroups();
+export default async function CinemasPage() {
+  const groups = await getAllTheatreGroups();
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">

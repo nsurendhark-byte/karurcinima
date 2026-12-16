@@ -3,11 +3,13 @@ import { HomeClient } from "@/components/HomeClient";
 
 export const dynamic = "force-dynamic";
 
-export default function HomePage() {
-  const movies = getAllMovies(false);
-  const groups = getAllTheatreGroups();
-  const showtimes = getShowtimes();
-  const offers = getActiveOffers();
+export default async function HomePage() {
+  const [movies, groups, showtimes, offers] = await Promise.all([
+    getAllMovies(false),
+    getAllTheatreGroups(),
+    getShowtimes(),
+    getActiveOffers(),
+  ]);
 
   return <HomeClient movies={movies} groups={groups} showtimes={showtimes} offers={offers} />;
 }

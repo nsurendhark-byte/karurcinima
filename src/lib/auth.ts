@@ -16,9 +16,24 @@ export interface SessionUser {
   mobile_verified: number;
 }
 
+declare global {
+  // eslint-disable-next-line no-var
+  var __karurEphemeralSecret: string | undefined;
+}
+
 function getSecret(): string {
   if (process.env.AUTH_SECRET && process.env.AUTH_SECRET.length >= 16) {
     return process.env.AUTH_SECRET;
+  }
+  if (process.env.VERCEL === "1" || process.env.NODE_ENV === "production") {
+    if (!global.__karurEphemeralSecret) {
+      // Fallback only if AUTH_SECRET was omitted; warn clearly in server logs.
+      console.warn(
+        "[Karur Cinemas] AUTH_SECRET is not set. Configure a 32+ character AUTH_SECRET environment variable for persistent sessions across deployments."
+      );
+      global.__karurEphemeralSecret = crypto.randomBytes(32).toString("hex");
+    }
+    return global.__karurEphemeralSecret;
   }
   const dir = path.dirname(SECRET_FILE);
   if (!fs.existsSync(dir)) {
@@ -84,11 +99,12 @@ export async function getCurrentUser(): Promise<SessionUser | null> {
   const verified = verifySessionToken(token);
   if (!verified) return null;
 
-  const db = getDb();
-  const user = db
-    .prepare("SELECT id, name, email, mobile, role, mobile_verified FROM users WHERE id = ?")
-    .get(verified.userId) as SessionUser | undefined;
-  return user ? { ...user } : null;
+  const db = await getDb();
+  const user = await db.queryOne<SessionUser>(
+    "SELECT id, name, email, mobile, role, mobile_verified FROM users WHERE id = ?",
+    [verified.userId]
+  );
+  return user ?? null;
 }
 
 export async function requireAdmin(): Promise<SessionUser | null> {

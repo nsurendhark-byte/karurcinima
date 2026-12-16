@@ -8,17 +8,18 @@ export async function GET(
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
-  releaseExpiredHolds();
+  await releaseExpiredHolds();
 
-  const showtime = getShowtimeById(id);
+  const showtime = await getShowtimeById(id);
   if (!showtime || showtime.status !== "SCHEDULED") {
     return NextResponse.json({ error: "Showtime not found or cancelled." }, { status: 404 });
   }
 
-  const db = getDb();
-  const occupiedRows = db
-    .prepare("SELECT seat_label, status FROM booked_seats WHERE showtime_id = ?")
-    .all(id) as { seat_label: string; status: "HELD" | "CONFIRMED" }[];
+  const db = await getDb();
+  const occupiedRows = await db.queryAll<{ seat_label: string; status: "HELD" | "CONFIRMED" }>(
+    "SELECT seat_label, status FROM booked_seats WHERE showtime_id = ?",
+    [id]
+  );
 
   const occupiedMap: Record<string, "HELD" | "CONFIRMED"> = {};
   for (const row of occupiedRows) {
